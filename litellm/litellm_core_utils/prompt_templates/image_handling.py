@@ -1,0 +1,526 @@
+"""
+Helper functions to handle images passed in messages
+"""
+
+import asyncio
+import base64
+import time
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from itertools import chain, takewhile
+from types import MappingProxyType
+from typing import Final
+
+import httpx
+from httpx import USE_CLIENT_DEFAULT, Response
+
+import litellm
+from litellm import verbose_logger
+from litellm.caching.caching import InMemoryCache
+from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
+from litellm.litellm_core_utils.prompt_templates.common_utils import infer_content_type_from_url_and_content
+from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get, safe_get
+from litellm.types.llms.openai import AllMessageValues
+
+MAX_IMGS_IN_MEMORY: Final = 10
+MAX_CONCURRENT_REMOTE_MEDIA_FETCHES: Final = 20
+_FETCH_ATTEMPTS: Final = 3
+
+in_memory_cache: Final = InMemoryCache(max_size_in_memory=MAX_IMGS_IN_MEMORY)
+
+
+def _header_value(response: Response, name: str) -> str | None:
+    try:
+        return response.headers[name]
+    except KeyError:
+        return None
+
+
+def _process_image_response(response: Response, url: str, download_budget: int | None = None) -> str:
+    if response.status_code != 200:
+        raise litellm.ImageFetchError(
+            f"Error: Unable to fetch image from URL. Status code: {response.status_code}, url={url}"
+        )
+
+    if download_budget is not None and len(response.content) > download_budget:
+        raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {download_budget} bytes")
+
+    # Check size before downloading if Content-Length header is present
+    content_length: Final = _header_value(response, "Content-Length")
+    if content_length is not None:
+        size_mb = int(content_length) / (1024 * 1024)
+        if size_mb > MAX_IMAGE_URL_DOWNLOAD_SIZE_MB:
+            raise litellm.ImageFetchError(
+                f"Error: Image size ({size_mb:.2f}MB) exceeds maximum allowed size ({MAX_IMAGE_URL_DOWNLOAD_SIZE_MB}MB). url={url}"
+            )
+
+    # Stream download with size checking to prevent downloading huge files
+    max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
+    image_bytes: Final = bytearray()
+    bytes_downloaded = 0
+
+    for chunk in response.iter_bytes(chunk_size=8192):
+        bytes_downloaded += len(chunk)
+        if bytes_downloaded > max_bytes:
+            size_mb = bytes_downloaded / (1024 * 1024)
+            raise litellm.ImageFetchError(
+                f"Error: Image size ({size_mb:.2f}MB) exceeds maximum allowed size ({MAX_IMAGE_URL_DOWNLOAD_SIZE_MB}MB). url={url}"
+            )
+        image_bytes.extend(chunk)
+
+    base64_image: Final = base64.b64encode(image_bytes).decode("utf-8")
+
+    try:
+        img_type: Final = infer_content_type_from_url_and_content(
+            url=url,
+            content=bytes(image_bytes),
+            current_content_type=_header_value(response, "Content-Type"),
+        )
+    except ValueError as e:
+        raise litellm.ImageFetchError(
+            f"Error: Unable to determine image content type from the server's headers, the URL, or the image bytes. url={url}"
+        ) from e
+
+    result: Final = f"data:{img_type};base64,{base64_image}"
+    in_memory_cache.set_cache(url, result)
+    return result
+
+
+def _attempt_timeouts(timeout: float | httpx.Timeout | None) -> Iterable[float | httpx.Timeout | None]:
+    if timeout is None or isinstance(timeout, httpx.Timeout):
+        return (timeout,) * _FETCH_ATTEMPTS
+    deadline: Final = time.monotonic() + timeout
+    return (remaining for _ in range(_FETCH_ATTEMPTS) if (remaining := deadline - time.monotonic()) > 0)
+
+
+def _rejected_image_fetch(url: str, verdict: SSRFError) -> "litellm.ImageFetchError":
+    verbose_logger.warning("Image fetch of %s rejected before any request went out: %s", url, verdict)
+    return litellm.ImageFetchError(
+        "Error: Unable to fetch image from URL. The proxy could not resolve this host or its URL policy rejected it; "
+        f"an admin can check the proxy log and `user_url_allowed_hosts` in litellm_settings. url={url}"
+    )
+
+
+def _cached_image(url: str, max_bytes: int | None) -> str | None:
+    cached: Final[object] = in_memory_cache.get_cache(url)
+    if not isinstance(cached, str):
+        return None
+    size: Final = len(cached.partition(",")[2].rstrip("=")) * 3 // 4
+    if max_bytes is not None and size > max_bytes:
+        raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {max_bytes} bytes")
+    return cached
+
+
+async def async_convert_url_to_base64(
+    url: str, timeout: float | httpx.Timeout | None = None, *, max_bytes: int | None = None
+) -> str:
+    if url.startswith("data:") and ";base64," in url:
+        return url
+
+    # If MAX_IMAGE_URL_DOWNLOAD_SIZE_MB is 0, block all image downloads
+    if MAX_IMAGE_URL_DOWNLOAD_SIZE_MB == 0:
+        raise litellm.ImageFetchError(
+            f"Error: Image URL download is disabled (MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0). url={url}"
+        )
+
+    cached_result: Final = _cached_image(url, max_bytes)
+    if cached_result:
+        return cached_result
+
+    client: Final = litellm.module_level_aclient
+    for attempt_timeout in _attempt_timeouts(timeout):
+        try:
+            response = (
+                await async_safe_get(client, url, timeout=attempt_timeout)
+                if max_bytes is None
+                else await async_safe_get(
+                    _AsyncBodyPrefixReader(client.client),
+                    url,
+                    timeout=attempt_timeout,
+                    max_response_bytes=max_bytes + 1,
+                )
+            )
+            return _process_image_response(response, url, max_bytes)
+        except litellm.ImageFetchError:
+            raise
+        except SSRFError as e:
+            raise _rejected_image_fetch(url, e) from e
+        except Exception:
+            pass
+    raise litellm.ImageFetchError(f"Error: Unable to fetch image from URL after 3 attempts. url={url}")
+
+
+def convert_url_to_base64(
+    url: str, timeout: float | httpx.Timeout | None = None, *, max_bytes: int | None = None
+) -> str:
+    if url.startswith("data:") and ";base64," in url:
+        return url
+
+    # If MAX_IMAGE_URL_DOWNLOAD_SIZE_MB is 0, block all image downloads
+    if MAX_IMAGE_URL_DOWNLOAD_SIZE_MB == 0:
+        raise litellm.ImageFetchError(
+            f"Error: Image URL download is disabled (MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0). url={url}"
+        )
+
+    cached_result: Final = _cached_image(url, max_bytes)
+    if cached_result:
+        return cached_result
+
+    client: Final = litellm.module_level_client
+    for attempt_timeout in _attempt_timeouts(timeout):
+        try:
+            response = safe_get(
+                client if max_bytes is None else _ImageBodyReader(client.client, max_bytes + 1),
+                url,
+                timeout=attempt_timeout,
+            )
+            return _process_image_response(response, url, max_bytes)
+        except litellm.ImageFetchError:
+            raise
+        except SSRFError as e:
+            raise _rejected_image_fetch(url, e) from e
+        except Exception as e:
+            verbose_logger.exception(e)
+    raise litellm.ImageFetchError(
+        f"Error: Unable to fetch image from URL after 3 attempts. url={url}",
+    )
+
+
+_REMOTE_URL_PREFIXES: Final = ("http://", "https://")
+_REMOTE_MEDIA_PLACEHOLDER: Final = "data:image/png;base64,AA=="
+
+
+@dataclass(frozen=True, slots=True)
+class _RemoteImage:
+    part: Mapping[str, object]
+    image_url: Mapping[str, object] | None
+    url: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RemoteFile:
+    part: Mapping[str, object]
+    file: Mapping[str, object]
+    url: str
+
+
+def _as_mapping(value: object) -> Mapping[str, object] | None:
+    return value if isinstance(value, Mapping) else None  # pyright: ignore[reportUnknownVariableType]  # fields are parsed one by one
+
+
+def _remote_url(candidate: object) -> str | None:
+    return candidate if isinstance(candidate, str) and candidate.startswith(_REMOTE_URL_PREFIXES) else None
+
+
+_ANTHROPIC_MEDIA_BLOCK_TYPES: Final = frozenset({"document", "image"})
+
+
+@dataclass(frozen=True, slots=True)
+class _RemoteSource:
+    part: Mapping[str, object]
+    source: Mapping[str, object]
+    url: str
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteMedia:
+    url: str
+    fields: Mapping[str, object]
+    part_type: str
+
+
+_NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def inline_every_remote_url(_media: RemoteMedia) -> bool:
+    return True
+
+
+def inline_remote_image_urls(media: RemoteMedia) -> bool:
+    return media.part_type == "image_url"
+
+
+_DECODED_BODY_HEADERS: Final = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+
+
+def _with_body_prefix(response: Response, prefix: bytes) -> Response:
+    return Response(
+        response.status_code,
+        headers=[(name, value) for name, value in response.headers.multi_items() if name not in _DECODED_BODY_HEADERS],
+        content=prefix,
+        request=response.request,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ImageBodyReader:
+    client: httpx.Client
+    max_bytes: int
+
+    def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        follow_redirects: bool = False,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Response:
+        with self.client.stream(
+            "GET",
+            url,
+            headers={**(headers or {}), "Accept-Encoding": "identity"},
+            follow_redirects=follow_redirects,
+            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
+        ) as response:
+            if (response.headers.get("content-encoding") or "identity").lower() != "identity":
+                raise litellm.ImageFetchError("Error: A download with a size limit needs an uncompressed response")
+            return _with_body_prefix(response, next(response.iter_bytes(self.max_bytes), b""))
+
+
+@dataclass(frozen=True, slots=True)
+class _AsyncBodyPrefixReader:
+    client: httpx.AsyncClient
+
+    async def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        follow_redirects: bool = False,
+        timeout: float | httpx.Timeout | None = None,
+        max_response_bytes: int | None = None,
+    ) -> Response:
+        async with self.client.stream(
+            "GET",
+            url,
+            headers=headers,
+            follow_redirects=follow_redirects,
+            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
+        ) as response:
+            return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
+
+
+def _parse_remote_image(fields: Mapping[str, object]) -> _RemoteImage | None:
+    if fields.get("type") != "image_url":
+        return None
+    image_url: Final = fields.get("image_url")
+    image_url_fields: Final = _as_mapping(image_url)
+    url: Final = _remote_url(image_url_fields.get("url") if image_url_fields is not None else image_url)
+    return _RemoteImage(fields, image_url_fields, url) if url is not None else None
+
+
+def _parse_remote_file(fields: Mapping[str, object]) -> _RemoteFile | None:
+    file: Final = _as_mapping(fields.get("file")) if fields.get("type") == "file" else None
+    url: Final = _remote_url(file.get("file_id")) if file is not None else None
+    return _RemoteFile(fields, file, url) if file is not None and url is not None else None
+
+
+def _parse_remote_source(fields: Mapping[str, object]) -> _RemoteSource | None:
+    source: Final = _as_mapping(fields.get("source")) if fields.get("type") in _ANTHROPIC_MEDIA_BLOCK_TYPES else None
+    url: Final = _remote_url(source.get("url")) if source is not None and source.get("type") == "url" else None
+    return _RemoteSource(fields, source, url) if source is not None and url is not None else None
+
+
+def _parse_remote_part(part: object) -> _RemoteImage | _RemoteFile | _RemoteSource | None:
+    fields: Final = _as_mapping(part)
+    if fields is None:
+        return None
+    return _parse_remote_image(fields) or _parse_remote_file(fields) or _parse_remote_source(fields)
+
+
+def _remote_media(remote: _RemoteImage | _RemoteFile | _RemoteSource) -> RemoteMedia:
+    match remote:
+        case _RemoteImage(_, image_url, url):
+            return RemoteMedia(url, image_url if image_url is not None else _NO_FIELDS, "image_url")
+        case _RemoteFile(_, file, url):
+            return RemoteMedia(url, file, "file")
+        case _RemoteSource(part, source, url):
+            return RemoteMedia(url, source, str(part.get("type")))
+
+
+_PDF_FORMAT: Final = MappingProxyType({"format": "application/pdf"})
+
+
+def _inferred_format(file: Mapping[str, object], url: str) -> Mapping[str, str]:
+    return _PDF_FORMAT if "format" not in file and url.lower().endswith(".pdf") else MappingProxyType({})
+
+
+def _inlined_image_url(image_url: Mapping[str, object] | None, data_url: str) -> Mapping[str, object] | str:
+    return {**image_url, "url": data_url} if image_url is not None else data_url
+
+
+def _inlined_file(file: Mapping[str, object], url: str, data_url: str) -> Mapping[str, object]:
+    kept: Final = {k: v for k, v in file.items() if k != "file_id"}
+    return {**kept, **_inferred_format(file, url), "file_data": data_url}
+
+
+def _base64_source(url: str, data_url: str) -> Mapping[str, str]:
+    fetched_media_type, data = data_url.removeprefix("data:").split(";base64,", 1)
+    media_type: Final = "application/pdf" if url.lower().endswith(".pdf") else fetched_media_type
+    return {"type": "base64", "media_type": media_type, "data": data}
+
+
+def _inline(remote: _RemoteImage | _RemoteFile | _RemoteSource, data_url: str) -> Mapping[str, object]:
+    match remote:
+        case _RemoteImage(part, image_url, _):
+            return {**part, "image_url": _inlined_image_url(image_url, data_url)}
+        case _RemoteFile(part, file, url):
+            return {**part, "file": _inlined_file(file, url, data_url)}
+        case _RemoteSource(part, _, url):
+            return {**part, "source": _base64_source(url, data_url)}
+
+
+def _content_parts(message: Mapping[str, object]) -> tuple[object, ...]:
+    content: Final = message.get("content")
+    return tuple(content) if isinstance(content, list) else ()  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # parts are parsed one by one
+
+
+def _inline_part(part: object, data_urls: Mapping[str, str], should_inline: Callable[[RemoteMedia], bool]) -> object:
+    remote: Final = _parse_remote_part(part)
+    if remote is None or not should_inline(_remote_media(remote)):
+        return part
+    data_url: Final = data_urls.get(remote.url)
+    return _inline(remote, data_url) if data_url is not None else part
+
+
+def _inline_message(
+    message: AllMessageValues, data_urls: Mapping[str, str], should_inline: Callable[[RemoteMedia], bool]
+) -> AllMessageValues:
+    parts: Final = _content_parts(message)
+    if not parts:
+        return message
+    inlined_parts: Final = [_inline_part(part, data_urls, should_inline) for part in parts]
+    inlined_message: Final = {**message, "content": inlined_parts}
+    return inlined_message  # pyright: ignore[reportReturnType]  # the same message with its remote parts inlined
+
+
+async def _fetch_data_url(url: str, in_flight: asyncio.Semaphore, timeout: float | httpx.Timeout | None) -> str:
+    async with in_flight:
+        return await async_convert_url_to_base64(url, timeout=timeout)
+
+
+async def async_convert_urls_to_base64(
+    remote_urls: tuple[str, ...], timeout: float | httpx.Timeout | None = None
+) -> tuple[str, ...]:
+    in_flight: Final = asyncio.Semaphore(MAX_CONCURRENT_REMOTE_MEDIA_FETCHES)
+    fetches: Final = tuple(asyncio.create_task(_fetch_data_url(url, in_flight, timeout)) for url in remote_urls)
+    try:
+        return tuple(await asyncio.gather(*fetches))
+    except BaseException:
+        for fetch in fetches:
+            fetch.cancel()
+        await asyncio.gather(*fetches, return_exceptions=True)
+        raise
+
+
+async def _download_outcome(url: str, timeout: float | httpx.Timeout | None) -> "str | litellm.ImageFetchError":
+    try:
+        return await async_convert_url_to_base64(url, timeout=timeout)
+    except litellm.ImageFetchError as error:
+        return error
+
+
+async def _downloads_through_first_failure(
+    remote_urls: tuple[str, ...], timeout: float | httpx.Timeout | None
+) -> "AsyncIterator[str | litellm.ImageFetchError]":
+    for url in remote_urls:
+        yield (outcome := await _download_outcome(url, timeout))
+        if isinstance(outcome, litellm.ImageFetchError):
+            return
+
+
+async def async_fetch_urls_to_base64(
+    remote_urls: tuple[str, ...], timeout: float | httpx.Timeout | None = None
+) -> "Mapping[str, str | litellm.ImageFetchError]":
+    outcomes: Final = tuple([outcome async for outcome in _downloads_through_first_failure(remote_urls, timeout)])
+    return MappingProxyType(dict(zip(remote_urls[: len(outcomes)], outcomes, strict=True)))
+
+
+def _remote_urls_to_inline(
+    messages: Iterable[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
+) -> tuple[str, ...]:
+    parts: Final = chain.from_iterable(_content_parts(message) for message in messages)
+    remotes: Final = (remote for part in parts if (remote := _parse_remote_part(part)) is not None)
+    return tuple(dict.fromkeys(remote.url for remote in remotes if should_inline(_remote_media(remote))))
+
+
+def _message_parts(messages: Iterable[AllMessageValues]) -> Iterator[object]:
+    return chain.from_iterable(_content_parts(message) for message in messages)
+
+
+def _file_of_file_part(part: object) -> Mapping[str, object] | None:
+    fields: Final = _as_mapping(part)
+    return _as_mapping(fields.get("file")) if fields is not None and fields.get("type") == "file" else None
+
+
+def _file_id_url(part: object, url_starts: tuple[str, ...]) -> str | None:
+    file: Final = _file_of_file_part(part)
+    file_id: Final = file.get("file_id") if file is not None else None
+    return file_id if isinstance(file_id, str) and file_id.startswith(url_starts) else None
+
+
+def _is_readable_file_part_or_other_part(part: object) -> bool:
+    fields: Final = _as_mapping(part)
+    if fields is None or fields.get("type") != "file":
+        return fields is not None
+    file: Final = _file_of_file_part(part)
+    file_id: Final = file.get("file_id") if file is not None else None
+    return file is not None and (not file_id or isinstance(file_id, str))
+
+
+def has_file_id_urls(messages: Iterable[AllMessageValues], url_starts: tuple[str, ...]) -> bool:
+    return any(_file_id_url(part, url_starts) is not None for part in _message_parts(messages))
+
+
+def file_id_urls_before_an_unreadable_part(
+    messages: Iterable[AllMessageValues], url_starts: tuple[str, ...]
+) -> tuple[str, ...]:
+    readable_parts: Final = takewhile(_is_readable_file_part_or_other_part, _message_parts(messages))
+    return tuple(dict.fromkeys(url for part in readable_parts if (url := _file_id_url(part, url_starts)) is not None))
+
+
+def inline_remote_media(
+    messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
+    should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
+) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
+    remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
+    if not remote_urls:
+        return messages
+    data_urls: Final = MappingProxyType({url: convert_url_to_base64(url) for url in remote_urls})
+    return [_inline_message(message, data_urls, should_inline) for message in messages]
+
+
+def _with_file_data_placeholder(part: object) -> object:
+    fields: Final = _as_mapping(part)
+    file: Final = _file_of_file_part(part)
+    if fields is None or file is None or _remote_url(file.get("file_data")) is None:
+        return part
+    return {**fields, "file": {**file, "file_data": _REMOTE_MEDIA_PLACEHOLDER}}
+
+
+def _with_file_data_placeholders(message: AllMessageValues) -> AllMessageValues:
+    parts: Final = _content_parts(message)
+    if not parts:
+        return message
+    swapped: Final = {**message, "content": [_with_file_data_placeholder(part) for part in parts]}
+    return swapped  # pyright: ignore[reportReturnType]  # the same message with its remote file_data swapped
+
+
+def with_remote_media_placeholders(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    placeholders: Final = MappingProxyType(
+        dict.fromkeys(_remote_urls_to_inline(messages, inline_every_remote_url), _REMOTE_MEDIA_PLACEHOLDER)
+    )
+    inlined: Final = (_inline_message(message, placeholders, inline_every_remote_url) for message in messages)
+    return tuple(_with_file_data_placeholders(message) for message in inlined)
+
+
+async def async_inline_remote_media(
+    messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
+    should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
+) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
+    remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
+    if not remote_urls:
+        return messages
+    data_urls: Final = await async_convert_urls_to_base64(remote_urls)
+    inlined: Final = MappingProxyType(dict(zip(remote_urls, data_urls, strict=True)))
+    return [_inline_message(message, inlined, should_inline) for message in messages]
